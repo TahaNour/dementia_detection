@@ -44,6 +44,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Tuple
 
+import numpy as np
+
 # ---------------------------------------------------------------------------
 # Dependency guard — give a clear message if mediapipe / opencv are missing
 # ---------------------------------------------------------------------------
@@ -295,6 +297,11 @@ class SegmentConfig:
     min_segment_sec: float = 1.0
     # Process every Nth frame (1 = every frame). Higher = faster but coarser.
     frame_skip: int = 1
+    # Per-frame static-image threshold (0-255 scale). Frames whose mean
+    # pixel difference from the previous frame is below this value are
+    # treated as "static" (still image) and excluded from face-visible
+    # segments.  Set to 0.0 to disable static-frame filtering.
+    static_threshold: float = 1.5
     # Output CSV path.  None -> auto-generated from video filename.
     output_csv: Optional[str] = None
     # ---- YouTube options ----
@@ -335,35 +342,72 @@ def _create_face_landmarker(model_path: str, confidence: float):
     return mp.tasks.vision.FaceLandmarker.create_from_options(options)
 
 
-def _detect_face(detector, mode: str, frame, timestamp_ms: int) -> bool:
+def _is_static_face(face_crop, prev_face_crop_small, threshold: float):
     """
-    Run face detection on a single BGR frame.
+    Compare the current face crop to the previous one and decide whether
+    the face is static (a still photo).
 
-    For "detection" mode with multiple faces, any detection counts as
-    face-visible (the largest/most prominent face is the default).
+    Both crops are down-scaled to a fixed size for a fast, resolution-
+    independent comparison.
 
     Parameters
     ----------
-    detector     : FaceDetector | FaceLandmarker
-    mode         : "detection" or "mesh"
-    frame        : BGR numpy array from OpenCV
-    timestamp_ms : monotonically increasing timestamp in milliseconds
+    face_crop : np.ndarray
+        BGR crop of the detected face region (full resolution).
+    prev_face_crop_small : np.ndarray | None
+        Down-scaled version of the previous face crop, or None on the
+        first detection.
+    threshold : float
+        Mean absolute pixel difference (0-255) below which two face crops
+        are considered identical (static).
 
-    Returns True if a qualifying face is found.
+    Returns
+    -------
+    is_static : bool
+    new_small : np.ndarray
+        Down-scaled version of *face_crop* to store for next comparison.
     """
-    # Convert BGR -> RGB and wrap in a MediaPipe Image
+    small = cv2.resize(face_crop, (64, 64)).astype(np.float32)
+    if prev_face_crop_small is None:
+        return False, small  # first face is never considered static
+    diff = np.mean(np.abs(small - prev_face_crop_small))
+    return diff < threshold, small
+
+
+def _detect_face_bbox(detector, mode: str, frame, timestamp_ms: int):
+    """
+    Run face detection and return the bounding-box of the first face found.
+
+    Returns
+    -------
+    bbox : tuple (x, y, w, h) in pixel coordinates, or None if no face.
+    """
+    h_frame, w_frame = frame.shape[:2]
     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
     mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
 
     if mode == "detection":
         result = detector.detect_for_video(mp_image, timestamp_ms)
-        return len(result.detections) > 0
+        if not result.detections:
+            return None
+        bb = result.detections[0].bounding_box
+        return (bb.origin_x, bb.origin_y, bb.width, bb.height)
 
     elif mode == "mesh":
         result = detector.detect_for_video(mp_image, timestamp_ms)
-        return bool(result.face_landmarks)
+        if not result.face_landmarks:
+            return None
+        # Derive bounding box from landmarks (normalised 0-1)
+        lms = result.face_landmarks[0]
+        xs = [lm.x for lm in lms]
+        ys = [lm.y for lm in lms]
+        x_min = int(min(xs) * w_frame)
+        x_max = int(max(xs) * w_frame)
+        y_min = int(min(ys) * h_frame)
+        y_max = int(max(ys) * h_frame)
+        return (x_min, y_min, x_max - x_min, y_max - y_min)
 
-    return False
+    return None
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -433,6 +477,10 @@ def extract_face_segments(cfg: SegmentConfig) -> List[Tuple[float, float]]:
     print(f"[INFO] Gap tolerance : {cfg.gap_tolerance_sec}s "
           f"({gap_tolerance_frames} frames)")
     print(f"[INFO] Min segment   : {cfg.min_segment_sec}s")
+    if cfg.static_threshold > 0:
+        print(f"[INFO] Static face   : threshold {cfg.static_threshold} (per-pixel 0-255)")
+    else:
+        print(f"[INFO] Static face   : disabled")
     if cfg.frame_skip > 1:
         print(f"[INFO] Frame skip    : every {cfg.frame_skip} frame(s)")
     print()
@@ -455,7 +503,9 @@ def extract_face_segments(cfg: SegmentConfig) -> List[Tuple[float, float]]:
     last_seen: Optional[int] = None            # last frame where face was detected
     frame_idx = -1
     processed = 0
+    static_skipped = 0
     last_timestamp_ms = -1                     # enforce monotonic timestamps
+    prev_face_small = None                     # down-scaled prev face crop for static check
 
     t0 = time.perf_counter()
 
@@ -475,11 +525,33 @@ def extract_face_segments(cfg: SegmentConfig) -> List[Tuple[float, float]]:
             timestamp_ms = last_timestamp_ms + 1
         last_timestamp_ms = timestamp_ms
 
+        # --- Detect face and get bounding box ---
         try:
-            face_found = _detect_face(detector, cfg.mode, frame, timestamp_ms)
+            bbox = _detect_face_bbox(detector, cfg.mode, frame, timestamp_ms)
         except Exception:
-            # Rare edge case: corrupted frame. Treat as no detection.
-            face_found = False
+            bbox = None
+
+        face_found = bbox is not None
+
+        # --- Per-face static check (only when a face is detected) ---
+        if face_found and cfg.static_threshold > 0:
+            x, y, w, h = bbox
+            fh, fw = frame.shape[:2]
+            # Clamp to frame bounds
+            x0 = max(0, x)
+            y0 = max(0, y)
+            x1 = min(fw, x + w)
+            y1 = min(fh, y + h)
+            if x1 > x0 and y1 > y0:
+                face_crop = frame[y0:y1, x0:x1]
+                is_static, new_small = _is_static_face(
+                    face_crop, prev_face_small, cfg.static_threshold
+                )
+                prev_face_small = new_small
+                if is_static:
+                    # Face region hasn't changed → still photo, treat as no face
+                    face_found = False
+                    static_skipped += 1
 
         processed += 1
 
@@ -508,6 +580,9 @@ def extract_face_segments(cfg: SegmentConfig) -> List[Tuple[float, float]]:
 
     print(f"[INFO] Processed {processed} frames in {elapsed:.1f}s "
           f"({processed / max(elapsed, 1e-9):.0f} fps)")
+    if static_skipped:
+        print(f"[INFO] Static frames skipped: {static_skipped} "
+              f"({static_skipped / max(processed, 1) * 100:.1f}% of processed)")
 
     # ------------------------------------------------------------------
     # 3b. Clean up downloaded YouTube video (unless --keep-video)
@@ -597,6 +672,7 @@ def process_video(
     frame_skip: int = 1,
     output_csv: Optional[str] = None,
     write_csv: bool = True,
+    static_threshold: float = 1.5,
     stream: bool = False,
     keep_video: bool = False,
 ) -> List[Tuple[float, float]]:
@@ -625,6 +701,9 @@ def process_video(
         Path for the output CSV.  None -> auto-generated.
     write_csv : bool
         Whether to write the CSV (default True).
+    static_threshold : float
+        Per-frame mean pixel difference (0-255) below which consecutive
+        frames are considered static and excluded.  0.0 disables the check.
     stream : bool
         If True *and* video_path is a YouTube URL, stream directly
         without downloading.  Ignored for local files.
@@ -644,6 +723,7 @@ def process_video(
         min_segment_sec=min_segment,
         frame_skip=frame_skip,
         output_csv=output_csv,
+        static_threshold=static_threshold,
         stream=stream,
         keep_video=keep_video,
     )
@@ -754,6 +834,12 @@ def main() -> None:
         help="Output CSV path. Default: <video_name>_segments.csv.",
     )
     parser.add_argument(
+        "--static-threshold", type=float, default=0.5,
+        help="Mean pixel difference (0-255) in the face region below which "
+             "consecutive faces are considered a static photo and excluded "
+             "from face-visible segments. Set to 0 to disable. Default: 0.5.",
+    )
+    parser.add_argument(
         "--stream", action="store_true", default=False,
         help="(YouTube only) Stream directly without downloading. "
              "Faster start but less reliable.",
@@ -784,6 +870,7 @@ def main() -> None:
         min_segment_sec=args.min_segment,
         frame_skip=args.frame_skip,
         output_csv=args.output,
+        static_threshold=args.static_threshold,
         stream=args.stream,
         keep_video=args.keep_video,
     )
