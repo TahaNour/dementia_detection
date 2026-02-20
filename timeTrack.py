@@ -301,7 +301,7 @@ class SegmentConfig:
     # pixel difference from the previous frame is below this value are
     # treated as "static" (still image) and excluded from face-visible
     # segments.  Set to 0.0 to disable static-frame filtering.
-    static_threshold: float = 1.5
+    static_threshold: float = 0.5
     # Output CSV path.  None -> auto-generated from video filename.
     output_csv: Optional[str] = None
     # ---- YouTube options ----
@@ -672,7 +672,7 @@ def process_video(
     frame_skip: int = 1,
     output_csv: Optional[str] = None,
     write_csv: bool = True,
-    static_threshold: float = 1.5,
+    static_threshold: float = 0.5,
     stream: bool = False,
     keep_video: bool = False,
 ) -> List[Tuple[float, float]]:

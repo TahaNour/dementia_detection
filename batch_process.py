@@ -103,6 +103,7 @@ def process_all(
     gap_tolerance: float = 0.5,
     min_segment: float = 1.0,
     frame_skip: int = 1,
+    static_threshold: float = 0.5,
     stream: bool = False,
     keep_video: bool = False,
 ) -> Dict[str, List[Tuple[str, List[Tuple[float, float]]]]]:
@@ -135,6 +136,7 @@ def process_all(
                     min_segment=min_segment,
                     frame_skip=frame_skip,
                     write_csv=False,       # we collect results in memory
+                    static_threshold=static_threshold,
                     stream=stream,
                     keep_video=keep_video,
                 )
@@ -261,6 +263,12 @@ def main() -> None:
         help="Process every Nth frame. Default: 1.",
     )
     parser.add_argument(
+        "--static-threshold", type=float, default=0.5,
+        help="Mean pixel difference (0-255) in the face region below which "
+             "consecutive faces are considered a static photo and excluded. "
+             "Set to 0 to disable. Default: 0.5.",
+    )
+    parser.add_argument(
         "--stream", action="store_true", default=False,
         help="Stream YouTube videos directly (no download).",
     )
@@ -289,6 +297,7 @@ def main() -> None:
         gap_tolerance=args.gap_tolerance,
         min_segment=args.min_segment,
         frame_skip=args.frame_skip,
+        static_threshold=args.static_threshold,
         stream=args.stream,
         keep_video=args.keep_video,
     )
