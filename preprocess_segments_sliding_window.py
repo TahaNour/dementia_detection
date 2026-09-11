@@ -128,7 +128,13 @@ CLI options
 
 --openface-csv PATH
     CSV path containing AU asymmetry scores used with --use-openface.
-    Required when --use-openface is enabled.
+    Optional when --openface-dir is provided.
+    Default: empty
+
+--openface-dir PATH
+    Folder containing OpenFace per-video CSV files.
+    Asymmetry is computed from mirrored landmark geometry per frame.
+    Optional when --openface-csv is provided.
     Default: empty
 
 --dry-run
@@ -149,7 +155,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 import cv2
 import mediapipe as mp
@@ -218,6 +224,44 @@ BROW_LANDMARKS = [46, 52, 55, 65, 70, 105, 107, 276, 282, 285, 295, 300, 334, 33
 EXPRESSIVE_LANDMARKS = sorted(set(MOUTH_LANDMARKS + EYE_LANDMARKS + BROW_LANDMARKS))
 NOSE_TIP_INDEX = 1
 
+# Pass2 crop settings.
+CROP_MARGIN_FRAC = 0.30
+CROP_SUBTITLE_FRAC = 0.10
+MIN_FACE_FRAMES = 3
+
+# Pairs from the 68-point OpenFace landmark set used for mirror asymmetry.
+OPENFACE_MIRROR_PAIRS: List[Tuple[int, int]] = [
+    (0, 16),
+    (1, 15),
+    (2, 14),
+    (3, 13),
+    (4, 12),
+    (5, 11),
+    (6, 10),
+    (7, 9),
+    (17, 26),
+    (18, 25),
+    (19, 24),
+    (20, 23),
+    (21, 22),
+    (31, 35),
+    (32, 34),
+    (36, 45),
+    (37, 44),
+    (38, 43),
+    (39, 42),
+    (40, 47),
+    (41, 46),
+    (48, 54),
+    (49, 53),
+    (50, 52),
+    (59, 55),
+    (58, 56),
+    (60, 64),
+    (61, 63),
+    (67, 65),
+]
+
 
 @dataclass
 class FailureRecord:
@@ -261,6 +305,18 @@ class SequenceCandidate:
     clip_yield: int
 
 
+@dataclass
+class OpenFaceTrack:
+    frames: np.ndarray
+    scores: np.ndarray
+
+
+@dataclass
+class OpenFaceData:
+    summary_scores: Dict[Tuple[str, int, int, int], float]
+    frame_tracks: Dict[str, OpenFaceTrack]
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Two-pass micro-expression preprocessing")
     parser.add_argument("--excel", default="segments_visage.xlsx")
@@ -286,10 +342,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--limit-per-type", type=int, default=0)
     parser.add_argument("--use-openface", action="store_true")
     parser.add_argument("--openface-csv", default="")
+    parser.add_argument("--openface-dir", default="")
     parser.add_argument(
         "--landmark-model",
         default="models/face_landmarker.task",
         help="Path to MediaPipe Face Landmarker task model.",
+    )
+    parser.add_argument(
+        "--selected-manifest",
+        default="selected_sequences.csv",
+        help="Path to selected_sequences.csv for resume extraction.",
+    )
+    parser.add_argument(
+        "--resume-extract",
+        action="store_true",
+        help="Skip pass1/selection and only extract using --selected-manifest.",
     )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--verbose", action="store_true")
@@ -311,8 +378,8 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ValueError("landmark-sample-step must be > 0")
     if args.min_seq_frames <= 0:
         raise ValueError("min-seq-frames must be > 0")
-    if args.use_openface and not args.openface_csv:
-        raise ValueError("--use-openface requires --openface-csv")
+    if args.use_openface and not args.openface_csv and not args.openface_dir:
+        raise ValueError("--use-openface requires --openface-csv and/or --openface-dir")
 
 
 def resolve_excel_path(path_str: str) -> Path:
@@ -535,6 +602,19 @@ def estimate_bytes_per_frame(
     return max(q75, 1)
 
 
+def _canonical_openface_key(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(value).strip().lower())
+
+
+def _openface_video_keys(video_id: str, video_path: Path) -> List[str]:
+    keys = [
+        _canonical_openface_key(video_id),
+        _canonical_openface_key(video_path.stem),
+        _canonical_openface_key(video_path.name),
+    ]
+    return [k for k in keys if k]
+
+
 def load_openface_scores(csv_path: str) -> Dict[Tuple[str, int, int, int], float]:
     if not csv_path:
         return {}
@@ -557,7 +637,135 @@ def load_openface_scores(csv_path: str) -> Dict[Tuple[str, int, int, int], float
     return scores
 
 
-def create_face_landmarker(model_path: str):
+def _openface_required_columns() -> Set[str]:
+    cols: Set[str] = {"frame", "x_30", "x_36", "y_36", "x_45", "y_45"}
+    for left_idx, right_idx in OPENFACE_MIRROR_PAIRS:
+        cols.add(f"x_{left_idx}")
+        cols.add(f"y_{left_idx}")
+        cols.add(f"x_{right_idx}")
+        cols.add(f"y_{right_idx}")
+    return cols
+
+
+def _build_openface_track(df: pd.DataFrame) -> Optional[OpenFaceTrack]:
+    df = df.copy()
+    df.columns = [str(col).strip() for col in df.columns]
+    required = _openface_required_columns()
+    if not required.issubset(set(df.columns)):
+        return None
+
+    center_x = pd.to_numeric(df["x_30"], errors="coerce").to_numpy(dtype=np.float32)
+    x36 = pd.to_numeric(df["x_36"], errors="coerce").to_numpy(dtype=np.float32)
+    y36 = pd.to_numeric(df["y_36"], errors="coerce").to_numpy(dtype=np.float32)
+    x45 = pd.to_numeric(df["x_45"], errors="coerce").to_numpy(dtype=np.float32)
+    y45 = pd.to_numeric(df["y_45"], errors="coerce").to_numpy(dtype=np.float32)
+
+    eye_dist = np.sqrt((x36 - x45) ** 2 + (y36 - y45) ** 2)
+    eye_dist = np.where(eye_dist > 1e-6, eye_dist, np.nan)
+
+    pair_dists: List[np.ndarray] = []
+    for left_idx, right_idx in OPENFACE_MIRROR_PAIRS:
+        xl = pd.to_numeric(df[f"x_{left_idx}"], errors="coerce").to_numpy(dtype=np.float32)
+        yl = pd.to_numeric(df[f"y_{left_idx}"], errors="coerce").to_numpy(dtype=np.float32)
+        xr = pd.to_numeric(df[f"x_{right_idx}"], errors="coerce").to_numpy(dtype=np.float32)
+        yr = pd.to_numeric(df[f"y_{right_idx}"], errors="coerce").to_numpy(dtype=np.float32)
+
+        mirrored_xr = (2.0 * center_x) - xr
+        dx = xl - mirrored_xr
+        dy = yl - yr
+        pair_dists.append(np.sqrt(dx * dx + dy * dy))
+
+    stack = np.stack(pair_dists, axis=1)
+    asym = np.nanmedian(stack, axis=1) / eye_dist
+    asym = np.where(np.isfinite(asym), asym, 0.0).astype(np.float32)
+
+    frame_idx = pd.to_numeric(df["frame"], errors="coerce").to_numpy(dtype=np.float64)
+    frame_idx = frame_idx.astype(np.int64) - 1
+
+    valid = frame_idx >= 0
+    if not np.any(valid):
+        return None
+
+    frame_idx = frame_idx[valid]
+    asym = asym[valid]
+    order = np.argsort(frame_idx)
+    frame_idx = frame_idx[order]
+    asym = asym[order]
+
+    if frame_idx.size == 0:
+        return None
+
+    unique_frames, inv = np.unique(frame_idx, return_inverse=True)
+    max_scores = np.full(unique_frames.shape, -np.inf, dtype=np.float32)
+    np.maximum.at(max_scores, inv, asym)
+    max_scores = np.where(np.isfinite(max_scores), max_scores, 0.0).astype(np.float32)
+
+    return OpenFaceTrack(frames=unique_frames.astype(np.int32), scores=max_scores)
+
+
+def load_openface_tracks(openface_dir: str) -> Dict[str, OpenFaceTrack]:
+    if not openface_dir:
+        return {}
+
+    folder = Path(openface_dir)
+    if not folder.exists() or not folder.is_dir():
+        raise FileNotFoundError(f"OpenFace directory not found: {folder}")
+
+    tracks: Dict[str, OpenFaceTrack] = {}
+    required_cols = _openface_required_columns()
+
+    for csv_path in sorted(folder.glob("*.csv")):
+        try:
+            df = pd.read_csv(csv_path, low_memory=False)
+        except ValueError:
+            continue
+        if df.empty:
+            continue
+
+        track = _build_openface_track(df)
+        if track is None:
+            continue
+
+        key = _canonical_openface_key(csv_path.stem)
+        if not key:
+            continue
+
+        # Keep the track with more frames when duplicate names appear.
+        if key not in tracks or track.frames.size > tracks[key].frames.size:
+            tracks[key] = track
+
+    return tracks
+
+
+def compute_openface_sequence_score(
+    item: SegmentWorkItem,
+    abs_start: int,
+    abs_end: int,
+    openface_data: Optional[OpenFaceData],
+) -> float:
+    if openface_data is None:
+        return 0.0
+
+    exact_key = (item.video_id, item.segment_index, abs_start, abs_end)
+    if exact_key in openface_data.summary_scores:
+        return float(openface_data.summary_scores[exact_key])
+
+    for key in _openface_video_keys(item.video_id, item.video_path):
+        track = openface_data.frame_tracks.get(key)
+        if track is None:
+            continue
+
+        lo = int(np.searchsorted(track.frames, abs_start, side="left"))
+        hi = int(np.searchsorted(track.frames, abs_end, side="right"))
+        if hi <= lo:
+            continue
+
+        return float(np.mean(track.scores[lo:hi]))
+
+    return 0.0
+
+
+def create_face_landmarker(model_path: str, running_mode: str = "VIDEO"):
     model_file = Path(model_path)
     if not model_file.exists():
         raise FileNotFoundError(f"Face landmarker model not found: {model_file}")
@@ -566,12 +774,127 @@ def create_face_landmarker(model_path: str):
     from mediapipe.tasks.python import vision
 
     base_options = mp_python.BaseOptions(model_asset_path=str(model_file))
+    mode = running_mode.upper().strip()
+    if mode == "VIDEO":
+        mp_mode = vision.RunningMode.VIDEO
+    elif mode == "IMAGE":
+        mp_mode = vision.RunningMode.IMAGE
+    else:
+        raise ValueError(f"Unsupported running_mode: {running_mode}")
     options = vision.FaceLandmarkerOptions(
         base_options=base_options,
-        running_mode=vision.RunningMode.VIDEO,
+        running_mode=mp_mode,
         num_faces=1,
     )
     return vision.FaceLandmarker.create_from_options(options)
+
+
+def create_face_detector(model_path: str = "models/blaze_face_short_range.tflite"):
+    model_file = Path(model_path)
+    if not model_file.exists():
+        raise FileNotFoundError(f"Face detector model not found: {model_file}")
+
+    from mediapipe.tasks import python as mp_python
+    from mediapipe.tasks.python import vision
+
+    base_options = mp_python.BaseOptions(model_asset_path=str(model_file))
+    detector_options = vision.FaceDetectorOptions(base_options=base_options)
+    return vision.FaceDetector.create_from_options(detector_options)
+
+
+def _mask_subtitles(frame: np.ndarray, frac: float) -> np.ndarray:
+    if frac <= 0.0:
+        return frame
+    h = frame.shape[0]
+    cut = int(h * (1.0 - frac))
+    masked = frame.copy()
+    masked[cut:, :] = 0
+    return masked
+
+
+def _detect_face_box(detector, frame_bgr: np.ndarray) -> Optional[Tuple[int, int, int, int]]:
+    masked = _mask_subtitles(frame_bgr, CROP_SUBTITLE_FRAC)
+    rgb = cv2.cvtColor(masked, cv2.COLOR_BGR2RGB)
+    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+    result = detector.detect(mp_image)
+    if not result.detections:
+        return None
+
+    best = max(result.detections, key=lambda d: d.categories[0].score)
+    bb = best.bounding_box
+    return int(bb.origin_x), int(bb.origin_y), int(bb.width), int(bb.height)
+
+
+def _add_margin_and_square(
+    x: int,
+    y: int,
+    bw: int,
+    bh: int,
+    img_w: int,
+    img_h: int,
+    margin: float = CROP_MARGIN_FRAC,
+) -> Tuple[int, int, int, int]:
+    mx = int(bw * margin)
+    my = int(bh * margin)
+
+    x0 = x - mx
+    y0 = y - my
+    x1 = x + bw + mx
+    y1 = y + bh + my
+
+    side = max(x1 - x0, y1 - y0)
+    cx = (x0 + x1) // 2
+    cy = (y0 + y1) // 2
+    x0 = cx - side // 2
+    y0 = cy - side // 2
+    x1 = x0 + side
+    y1 = y0 + side
+
+    x0 = max(0, x0)
+    y0 = max(0, y0)
+    x1 = min(img_w, x1)
+    y1 = min(img_h, y1)
+
+    return x0, y0, x1, y1
+
+
+def _compute_stable_crop_box(
+    frames: List[np.ndarray],
+    detector,
+    min_faces: int = MIN_FACE_FRAMES,
+) -> Optional[Tuple[int, int, int, int]]:
+    boxes: List[Tuple[int, int, int, int]] = []
+    for frame in frames:
+        box = _detect_face_box(detector, frame)
+        if box is not None:
+            boxes.append(box)
+
+    if len(boxes) < min_faces:
+        return None
+
+    avg_x = int(np.mean([b[0] for b in boxes]))
+    avg_y = int(np.mean([b[1] for b in boxes]))
+    avg_bw = int(np.mean([b[2] for b in boxes]))
+    avg_bh = int(np.mean([b[3] for b in boxes]))
+
+    h, w = frames[0].shape[:2]
+    x0, y0, x1, y1 = _add_margin_and_square(avg_x, avg_y, avg_bw, avg_bh, w, h)
+    if (x1 - x0) < 20 or (y1 - y0) < 20:
+        return None
+    return x0, y0, x1, y1
+
+
+def _crop_and_resize_with_box(
+    frame: np.ndarray,
+    crop_box: Tuple[int, int, int, int],
+    target_size: int = 224,
+) -> Optional[np.ndarray]:
+    x0, y0, x1, y1 = crop_box
+    masked = _mask_subtitles(frame, CROP_SUBTITLE_FRAC)
+    crop = masked[y0:y1, x0:x1]
+    if crop.size == 0:
+        return None
+    return cv2.resize(crop, (target_size, target_size), interpolation=cv2.INTER_LINEAR)
 
 
 def localize_sequences_for_segment(
@@ -584,7 +907,7 @@ def localize_sequences_for_segment(
     failures: List[FailureRecord],
     no_face_by_video: Dict[Tuple[str, str], int],
     frame_counts_by_video: Dict[Tuple[str, str], int],
-    openface_scores: Dict[Tuple[str, int, int, int], float],
+    openface_data: Optional[OpenFaceData],
 ) -> Tuple[List[SequenceCandidate], Optional[SequenceCandidate]]:
     current_pos = position_state.get("next_frame")
     if current_pos is None or item.start_frame < current_pos:
@@ -711,8 +1034,7 @@ def localize_sequences_for_segment(
         shape_score = compute_shape_score(local_scores)
         abs_start = item.start_frame + seq_start
         abs_end = item.start_frame + seq_end
-        key_openface = (item.video_id, item.segment_index, abs_start, abs_end)
-        au_score = openface_scores.get(key_openface, 0.0)
+        au_score = compute_openface_sequence_score(item, abs_start, abs_end, openface_data)
 
         yld = clip_yield(seq_len, window_size=args.window_size, stride=args.stride)
         candidate = SequenceCandidate(
@@ -803,6 +1125,7 @@ def extract_selected_sequences(
     selected: Dict[str, List[SequenceCandidate]],
     output_root: Path,
     failures: List[FailureRecord],
+    face_detector,
     window_size: int = 10,
     stride: int = 3,
 ) -> Dict[str, int]:
@@ -886,22 +1209,57 @@ def extract_selected_sequences(
                     clip_dir.mkdir(parents=True, exist_ok=True)
 
                     clip_ok = True
-                    for frame_pos, clip_frame in enumerate(frame_buffer, start=1):
-                        out_path = clip_dir / f"frame_{frame_pos:04d}.png"
-                        if not cv2.imwrite(str(out_path), clip_frame):
-                            clip_ok = False
-                            failures.append(
-                                FailureRecord(
-                                    candidate.type_label,
-                                    candidate.video_id,
-                                    str(candidate.video_path),
-                                    str(candidate.excel_row),
-                                    str(candidate.segment_index),
-                                    "frame_write_failed",
-                                    str(out_path),
-                                )
+                    crop_box = _compute_stable_crop_box(list(frame_buffer), face_detector)
+                    if crop_box is None:
+                        clip_ok = False
+                        failures.append(
+                            FailureRecord(
+                                candidate.type_label,
+                                candidate.video_id,
+                                str(candidate.video_path),
+                                str(candidate.excel_row),
+                                str(candidate.segment_index),
+                                "face_crop_failed",
+                                "no_face_in_clip",
                             )
-                            break
+                        )
+                    else:
+                        for frame_pos, clip_frame in enumerate(frame_buffer, start=1):
+                            cropped_frame = _crop_and_resize_with_box(
+                                clip_frame,
+                                crop_box,
+                                target_size=224,
+                            )
+                            if cropped_frame is None:
+                                clip_ok = False
+                                failures.append(
+                                    FailureRecord(
+                                        candidate.type_label,
+                                        candidate.video_id,
+                                        str(candidate.video_path),
+                                        str(candidate.excel_row),
+                                        str(candidate.segment_index),
+                                        "face_crop_failed",
+                                        f"frame={frame_pos}",
+                                    )
+                                )
+                                break
+
+                            out_path = clip_dir / f"frame_{frame_pos:04d}.png"
+                            if not cv2.imwrite(str(out_path), cropped_frame):
+                                clip_ok = False
+                                failures.append(
+                                    FailureRecord(
+                                        candidate.type_label,
+                                        candidate.video_id,
+                                        str(candidate.video_path),
+                                        str(candidate.excel_row),
+                                        str(candidate.segment_index),
+                                        "frame_write_failed",
+                                        str(out_path),
+                                    )
+                                )
+                                break
 
                     if clip_ok:
                         clips_written_by_class[candidate.type_label] += 1
@@ -977,6 +1335,96 @@ def class_failure_rate(failures: List[FailureRecord], frame_counts_by_video: Dic
     return out
 
 
+def build_video_id_to_path(
+    workbook: Dict[str, pd.DataFrame],
+    sheet_map: Dict[str, str],
+    ordered_videos: Dict[str, List[Path]],
+    limit_per_type: int,
+) -> Dict[Tuple[str, str], Path]:
+    mapping: Dict[Tuple[str, str], Path] = {}
+    for type_label in ["D", "N"]:
+        df = workbook[sheet_map[type_label]]
+        videos = ordered_videos[type_label]
+        for row_idx in range(len(df)):
+            if limit_per_type and row_idx >= limit_per_type:
+                break
+            if row_idx >= len(videos):
+                break
+            row = df.iloc[row_idx]
+            video_id = sanitize_name(str(row.iloc[0]), f"{type_label}_row_{row_idx + 1:04d}")
+            mapping[(type_label, video_id)] = videos[row_idx]
+    return mapping
+
+
+def load_selected_manifest(
+    manifest_path: str,
+    video_id_to_path: Dict[Tuple[str, str], Path],
+    failures: List[FailureRecord],
+) -> Dict[str, List[SequenceCandidate]]:
+    path = Path(manifest_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Selected manifest not found: {path}")
+
+    df = pd.read_csv(path)
+    required = {
+        "type",
+        "video_id",
+        "excel_row",
+        "segment_index",
+        "sequence_id",
+        "seq_start",
+        "seq_end",
+        "seq_len",
+        "peak_score",
+        "mean_score",
+        "shape_score",
+        "au_asymmetry_score",
+        "clip_yield",
+    }
+    if not required.issubset(set(df.columns)):
+        raise ValueError(f"Selected manifest missing required columns: {required}")
+
+    selected: Dict[str, List[SequenceCandidate]] = {"D": [], "N": []}
+    for _, row in df.iterrows():
+        type_label = str(row["type"]).strip()
+        video_id = str(row["video_id"]).strip()
+        key = (type_label, video_id)
+        video_path = video_id_to_path.get(key)
+        if video_path is None:
+            failures.append(
+                FailureRecord(
+                    type_label,
+                    video_id,
+                    "",
+                    str(row["excel_row"]),
+                    str(row["segment_index"]),
+                    "resume_video_mapping_missing",
+                )
+            )
+            continue
+
+        candidate = SequenceCandidate(
+            type_label=type_label,
+            video_id=video_id,
+            video_path=video_path,
+            excel_row=int(row["excel_row"]),
+            segment_index=int(row["segment_index"]),
+            sequence_id=int(row["sequence_id"]),
+            seq_start=int(row["seq_start"]),
+            seq_end=int(row["seq_end"]),
+            seq_len=int(row["seq_len"]),
+            peak_score=float(row["peak_score"]),
+            mean_score=float(row["mean_score"]),
+            shape_score=int(row["shape_score"]),
+            au_asymmetry_score=float(row["au_asymmetry_score"]),
+            clip_yield=int(row["clip_yield"]),
+        )
+        if type_label in selected:
+            selected[type_label].append(candidate)
+
+    return selected
+
+
 def main() -> None:
     args = parse_args()
     validate_args(args)
@@ -1002,6 +1450,37 @@ def main() -> None:
     }
 
     failures: List[FailureRecord] = []
+    video_id_to_path = build_video_id_to_path(
+        workbook,
+        sheet_map,
+        ordered_videos,
+        args.limit_per_type,
+    )
+
+    if args.resume_extract:
+        selected = load_selected_manifest(args.selected_manifest, video_id_to_path, failures)
+        clips_written = {"D": 0, "N": 0}
+        if not args.dry_run:
+            face_detector = create_face_detector()
+            try:
+                clips_written = extract_selected_sequences(
+                    selected,
+                    output_root,
+                    failures,
+                    face_detector,
+                    window_size=args.window_size,
+                    stride=args.stride,
+                )
+            finally:
+                face_detector.close()
+
+        fail_log = save_failures(failures, output_root)
+        print("\n" + "=" * 72)
+        print("Resume Extract Report")
+        print(f"selected sequences D/N:         {len(selected['D'])}/{len(selected['N'])}")
+        print(f"clips written D/N:              {clips_written['D']}/{clips_written['N']}")
+        print(f"failed items:                   {fail_log}")
+        return
 
     # Build segment worklist from valid rows/segments only.
     work_items: List[SegmentWorkItem] = []
@@ -1155,11 +1634,18 @@ def main() -> None:
     no_face_by_video: Dict[Tuple[str, str], int] = defaultdict(int)
     frame_counts_by_video: Dict[Tuple[str, str], int] = defaultdict(int)
 
-    openface_scores = load_openface_scores(args.openface_csv) if args.use_openface else {}
+    openface_data: Optional[OpenFaceData] = None
     if args.use_openface:
-        print(f"[*] OpenFace ranking enabled: {args.openface_csv}")
+        summary_scores = load_openface_scores(args.openface_csv) if args.openface_csv else {}
+        frame_tracks = load_openface_tracks(args.openface_dir) if args.openface_dir else {}
+        openface_data = OpenFaceData(summary_scores=summary_scores, frame_tracks=frame_tracks)
+        print(
+            "[*] OpenFace ranking enabled: "
+            f"summary_scores={len(summary_scores)} "
+            f"video_tracks={len(frame_tracks)}"
+        )
 
-    landmarker = create_face_landmarker(args.landmark_model)
+    landmarker = create_face_landmarker(args.landmark_model, running_mode="VIDEO")
     timestamp_state = {
         "value": 0,
         "step": 1,
@@ -1195,7 +1681,7 @@ def main() -> None:
                     failures,
                     no_face_by_video,
                     frame_counts_by_video,
-                    openface_scores,
+                    openface_data,
                 )
                 class_candidates[item.type_label].extend(seqs)
                 if fallback is not None:
@@ -1244,13 +1730,18 @@ def main() -> None:
 
     clips_written = {"D": 0, "N": 0}
     if not args.dry_run:
-        clips_written = extract_selected_sequences(
-            selected,
-            output_root,
-            failures,
-            window_size=args.window_size,
-            stride=args.stride,
-        )
+        face_detector = create_face_detector()
+        try:
+            clips_written = extract_selected_sequences(
+                selected,
+                output_root,
+                failures,
+                face_detector,
+                window_size=args.window_size,
+                stride=args.stride,
+            )
+        finally:
+            face_detector.close()
 
     fail_log = save_failures(failures, output_root)
 
